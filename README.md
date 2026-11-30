@@ -65,13 +65,14 @@ AI_Siren_Detection/
 
 ## Prerequisites
 
-* **MATLAB (R2023b or newer recommended)** with:
+* **MATLAB (R2024b)** with:
   * Audio Toolbox & *Audio Toolbox Model for YAMNet Network*
   * Deep Learning Toolbox
   * Signal Processing Toolbox
   * Simulink
 * **SUMO (Simulation of Urban MObility)** installed and added to system `PATH`
 * **Python 3.8+** with `traci` and `sumolib` installed
+* **UrbanSound8K Dataset (Optional):** Only required if retraining from raw audio files; pre-extracted features (`YAMNet_Features.mat`) and final trained model weights (`Model_YAMNet_NEWCNN.mat`) are already included in this repository.
 
 ---
 
