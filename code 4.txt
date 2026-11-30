@@ -1,0 +1,115 @@
+% =========================================================================
+% فحص وتأكيد سلامة وأرقام الموديل في مكانه الجديد:
+% D:\Model_YAMNet_NEWCNN\Model_YAMNet_NEWCNN.mat
+% =========================================================================
+clear; clc; close all;
+
+modelDir      = 'C:\Users\David Ehab\Downloads\New Model\Model_YAMNet_NEWCNN';
+modelPath     = fullfile(modelDir, 'Model_YAMNet_NEWCNN.mat');
+cvReportPath  = fullfile(modelDir, 'Experiment_Data_and_Model.mat');
+featCachePath = 'C:\Users\David Ehab\Downloads\New Model\YAMNet_Features.mat';
+
+assert(isfile(modelPath),     '❌ ملف الموديل غير موجود: %s', modelPath);
+assert(isfile(featCachePath), '❌ ملف YAMNet_Features.mat غير موجود: %s', featCachePath);
+
+fprintf('🔍 جاري فحص الملف: %s\n', modelPath);
+M = load(modelPath);
+
+assert(isfield(M, 'trainedNet') && isfield(M, 'classes') && isfield(M, 'sirenCol'), ...
+       '❌ ملف الموديل ينقصه متغيرات أساسية!');
+
+trainedNet = M.trainedNet;
+classes    = M.classes;
+sirenCol   = M.sirenCol;
+
+if isfield(M, 'officialThreshold')
+    thOfficial = M.officialThreshold;
+else
+    thOfficial = 0.55;
+end
+
+fprintf('✅ الموديل سليم وتم تحميله بنجاح!\n');
+if isfield(M, 'modelType'),  fprintf('   • النوع           : %s\n', M.modelType); end
+if isfield(M, 'exportDate'), fprintf('   • تاريخ التصدير   : %s\n', M.exportDate); end
+fprintf('   • العتبة الرسمية  : %.2f\n\n', thOfficial);
+
+% --- 1. اختبار فعلي مباشر للشبكة (trainedNet) على Fold 10 المستقل ---
+load(featCachePath, 'XFeat', 'Y', 'folds');
+Y     = Y(:);
+folds = folds(:);
+
+testIdx = (folds == 10);
+XTe     = XFeat(testIdx, :);
+y10     = (Y(testIdx) == 'Siren');
+
+tic;
+scores10 = predict(trainedNet, XTe);
+tPredMs  = toc * 1000;
+p10      = double(scores10(:, sirenCol));
+
+[~, ord10] = sort(p10, 'descend');
+yS10  = double(y10(ord10));
+roc10 = trapz([0; cumsum(1-yS10)/max(1,sum(~y10)); 1], ...
+              [0; cumsum(yS10)/max(1,sum(y10));    1]) * 100;
+
+fprintf('================ 1. اختبار مباشر لملف الموديل على Fold 10 (%d ملف) ================\n', numel(y10));
+fprintf('📈 Fold 10 ROC-AUC = %.2f%% | زمن التوقع لـ %d ملف = %.1f ms\n', roc10, numel(y10), tPredMs);
+fprintf('-----------------------------------------------------------------------------------\n');
+
+for th = 0.25:0.05:0.75
+    TP = sum(p10 >= th &  y10);
+    FN = sum(p10 <  th &  y10);
+    TN = sum(p10 <  th & ~y10);
+    FP = sum(p10 >= th & ~y10);
+    
+    rec  = 100 * TP / max(1, TP + FN);
+    prec = 100 * TP / max(1, TP + FP);
+    f1   = 200 * TP / max(1, 2*TP + FP + FN);
+    acc  = 100 * (TP + TN) / numel(y10);
+    
+    mark = '';
+    if abs(th - thOfficial) < 1e-6, mark = '  <-- العتبة الرسمية'; end
+    fprintf('Th=%.2f | Rec=%6.2f%% | Prec=%6.2f%% | F1=%6.2f%% | Acc=%6.2f%% | FP=%2d | FN=%2d%s\n', ...
+            th, rec, prec, f1, acc, FP, FN, mark);
+end
+fprintf('===================================================================================\n\n');
+
+% --- 2. التحقق من أرقام الـ 10-Fold CV الرسمية المحفوظة في نفس الفولدر ---
+if isfile(cvReportPath)
+    CV = load(cvReportPath, 'oofProb', 'rocAll', 'foldAUC');
+    oofProb = double(CV.oofProb(:));
+    yAll    = (Y == 'Siren');
+    
+    fprintf('================ 2. تأكيد أرقام 10-Fold CV الكاملة (%d ملف) ================\n', numel(yAll));
+    fprintf('📈 ROC-AUC الكلي: %.2f%% | متوسط الفولدات: %.2f%% (±%.2f%%)\n', ...
+            CV.rocAll, mean(CV.foldAUC), std(CV.foldAUC));
+    fprintf('-----------------------------------------------------------------------------\n');
+    
+    for th = [0.25, 0.40, 0.50, 0.55, 0.60, 0.70, 0.80]
+        TP = sum(oofProb >= th &  yAll);
+        FN = sum(oofProb <  th &  yAll);
+        TN = sum(oofProb <  th & ~yAll);
+        FP = sum(oofProb >= th & ~yAll);
+        
+        rec  = 100 * TP / max(1, TP + FN);
+        prec = 100 * TP / max(1, TP + FP);
+        f1   = 200 * TP / max(1, 2*TP + FP + FN);
+        acc  = 100 * (TP + TN) / numel(yAll);
+        
+        mark = '';
+        if abs(th - thOfficial) < 1e-6, mark = '  <-- العتبة الرسمية'; end
+        fprintf('Th=%.2f | Rec=%6.2f%% | Prec=%6.2f%% | F1=%6.2f%% | Acc=%6.2f%% | FP=%3d | FN=%3d%s\n', ...
+                th, rec, prec, f1, acc, FP, FN, mark);
+    end
+    fprintf('=============================================================================\n');
+end
+
+% --- 3. رسم Confusion Matrix لاختبار Fold 10 المباشر عند العتبة الرسمية ---
+YPred10 = repmat(categorical({'Other'}, classes), size(Y(testIdx)));
+YPred10(p10 >= thOfficial) = 'Siren';
+
+figure('Color', 'w', 'Position', [150, 150, 560, 440], 'Name', 'Verification - Model_YAMNet_NEWCNN');
+cm = confusionchart(Y(testIdx), YPred10);
+cm.Title         = sprintf('Verified Fold 10 CM (Model\\_YAMNet\\_NEWCNN | Th = %.2f)', thOfficial);
+cm.RowSummary    = 'row-normalized';
+cm.ColumnSummary = 'column-normalized';

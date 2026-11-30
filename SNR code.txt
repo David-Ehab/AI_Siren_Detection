@@ -1,0 +1,379 @@
+% =========================================================================
+% Unified Interactive Siren & SNR Tester (Optimized for Low SNR & Fast Response)
+% =========================================================================
+clear; clc; close all;
+
+modelPath = 'C:\Users\David Ehab\Downloads\New Model\Model_YAMNet_NEWCNN\Model_YAMNet_NEWCNN.mat';
+assert(isfile(modelPath), 'Model file not found: %s', modelPath);
+
+fprintf('Loading YAMNet and the trained classifier...\n');
+load(modelPath, 'trainedNet', 'sirenCol');
+
+netYAM = audioPretrainedNetwork("yamnet");
+gapIdx = find(arrayfun(@(l) isa(l, 'nnet.cnn.layer.GlobalAveragePooling2DLayer'), netYAM.Layers), 1, 'last');
+featLayer = netYAM.Layers(gapIdx).Name;
+
+fsTarget            = 22050;
+maxWinSamples       = round(2.2 * fsTarget); % نافذة أقصر لاستجابة أسرع
+minActiveSamples    = round(1 * fsTarget); % الحد الأدنى لبدء التوقع (إطار YAMNet كامل)
+stepTime            = 0.20;                   % تحديث كل 200 مللي ثانية
+stepSamples         = round(stepTime * fsTarget);
+consecutiveRequired = 2;
+silenceRMSThresh    = 0.0005;
+minPeakGate         = 0.0020;
+
+% تصميم فلتر Bandpass لعزل ترددات السرينة (450 Hz - 4500 Hz)
+[bFilt, aFilt] = butter(4, [450 4500] / (fsTarget / 2), 'bandpass');
+
+% State variables
+cleanAudio    = zeros(maxWinSamples, 1);
+noiseAudio    = [];
+P_sig         = 0.01;
+P_nz          = 0.01;
+fileName      = 'No file selected yet';
+isPlaying     = false;
+stepIdx       = 1;
+numSteps      = floor(maxWinSamples / stepSamples);
+totalDuration = 3.0;
+resetBuffer   = true;
+
+dummyS = yamnetPreprocess(zeros(minActiveSamples, 1), fsTarget);
+[tFrames, nBands] = size(dummyS(:,:,1,1));
+
+% =========================================================================
+% Build GUI and Interactive Controls
+% =========================================================================
+fig = figure('Color', 'w', 'Position', [60, 40, 1120, 770], ...
+    'Name', 'Interactive Siren Detection & SNR Lab (-10 dB to +10 dB)', ...
+    'NumberTitle', 'off', 'UserData', '');
+
+% 1. Mel-Spectrogram
+subplot('Position', [0.07, 0.73, 0.88, 0.21]);
+hImg = imagesc(1:tFrames, 1:nBands, repmat(-7, nBands, tFrames));
+axis xy; colormap(jet); colorbar; caxis([-7, 3]);
+hSpecTitle = title('Click "Select Video / Audio" to start testing', 'FontSize', 11, 'FontWeight', 'bold');
+ylabel('Mel Band (1-64)');
+
+% 2. Real-time Probability Bar
+subplot('Position', [0.07, 0.49, 0.88, 0.17]);
+hBar = bar(1, 0, 0.25, 'FaceColor', [0.2 0.6 0.2]);
+ylim([0 100]); xlim([0.5 1.5]); hold on;
+hThreshLine = yline(50, '--r', 'Threshold (50%)', 'LineWidth', 2.0, 'FontWeight', 'bold');
+ylabel('Siren Prob (%)'); set(gca, 'XTick', []);
+hStatus = title('Waiting to load a file...', 'FontSize', 12, 'FontWeight', 'bold', 'Color', [0.4 0.4 0.4]);
+grid on;
+
+% 3. Detection Timeline Plot
+axTimeline = subplot('Position', [0.07, 0.24, 0.88, 0.19]);
+hTimeline = plot(nan, nan, '-b', 'LineWidth', 1.8); hold on;
+hConfirmedPts = plot(nan, nan, 'ro', 'MarkerFaceColor', 'r', 'MarkerSize', 6);
+hTimelineThresh = yline(50, '--r', 'LineWidth', 1.2);
+xlim([0, 3]); ylim([0 105]);
+xlabel('Time in File (seconds)', 'FontWeight', 'bold');
+ylabel('Prob (%)', 'FontWeight', 'bold');
+title('Siren Detection Probability Timeline', 'FontSize', 10);
+grid on;
+
+% 4. Bottom Control Panel
+pnl = uipanel('Parent', fig, 'Position', [0.03, 0.015, 0.94, 0.165], ...
+    'BackgroundColor', [0.95 0.96 0.98], 'Title', 'Live Control Panel');
+
+uicontrol(pnl, 'Style', 'pushbutton', 'String', '📂 Select Video / Audio', ...
+    'Units', 'normalized', 'Position', [0.015, 0.53, 0.15, 0.36], ...
+    'FontWeight', 'bold', 'FontSize', 9.5, ...
+    'Callback', @(~,~) set(fig, 'UserData', 'load_main'));
+
+hNoiseMode = uicontrol(pnl, 'Style', 'popupmenu', ...
+    'String', {'AWGN (Synthetic Noise - No File)', 'External Noise File (Street/Horn)'}, ...
+    'Units', 'normalized', 'Position', [0.175, 0.53, 0.21, 0.35], ...
+    'FontWeight', 'bold', 'FontSize', 9, ...
+    'Callback', @(~,~) set(fig, 'UserData', 'mode_change'));
+
+uicontrol(pnl, 'Style', 'pushbutton', 'String', '🔊 Load Noise File', ...
+    'Units', 'normalized', 'Position', [0.395, 0.53, 0.14, 0.36], ...
+    'FontWeight', 'bold', 'FontSize', 9, ...
+    'Callback', @(~,~) set(fig, 'UserData', 'load_noise'));
+
+hChkNoise = uicontrol(pnl, 'Style', 'checkbox', 'String', 'Enable Noise (SNR)', ...
+    'Units', 'normalized', 'Position', [0.545, 0.55, 0.145, 0.32], ...
+    'BackgroundColor', [0.95 0.96 0.98], 'FontWeight', 'bold', 'Value', 1);
+
+hBtnPlay = uicontrol(pnl, 'Style', 'pushbutton', 'String', '⏸ Pause', ...
+    'Units', 'normalized', 'Position', [0.70, 0.53, 0.10, 0.36], ...
+    'FontWeight', 'bold', ...
+    'Callback', @(~,~) set(fig, 'UserData', 'toggle_play'));
+
+uicontrol(pnl, 'Style', 'pushbutton', 'String', '⏮ Restart', ...
+    'Units', 'normalized', 'Position', [0.808, 0.53, 0.075, 0.36], ...
+    'FontWeight', 'bold', ...
+    'Callback', @(~,~) set(fig, 'UserData', 'restart'));
+
+hChkLoop = uicontrol(pnl, 'Style', 'checkbox', 'String', 'Loop', ...
+    'Units', 'normalized', 'Position', [0.895, 0.55, 0.08, 0.32], ...
+    'BackgroundColor', [0.95 0.96 0.98], 'FontWeight', 'bold', 'Value', 1);
+
+hSnrLabel = uicontrol(pnl, 'Style', 'text', 'String', 'SNR: -5 dB', ...
+    'Units', 'normalized', 'Position', [0.015, 0.06, 0.21, 0.38], ...
+    'BackgroundColor', [0.95 0.96 0.98], 'ForegroundColor', [0.0 0.30 0.70], ...
+    'FontSize', 13, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
+
+% ضبط القيمة الافتراضية على -5 dB للاختبار المباشر
+hSnrSlider = uicontrol(pnl, 'Style', 'slider', 'Min', -10, 'Max', 10, 'Value', -5, ...
+    'Units', 'normalized', 'Position', [0.23, 0.12, 0.25, 0.28], ...
+    'SliderStep', [1/20, 5/20]);
+
+hThLabel = uicontrol(pnl, 'Style', 'text', 'String', 'Decision Threshold: 50%', ...
+    'Units', 'normalized', 'Position', [0.52, 0.10, 0.21, 0.30], ...
+    'BackgroundColor', [0.95 0.96 0.98], 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
+
+hThSlider = uicontrol(pnl, 'Style', 'slider', 'Min', 0.10, 'Max', 0.95, 'Value', 0.50, ...
+    'Units', 'normalized', 'Position', [0.735, 0.12, 0.245, 0.28], ...
+    'SliderStep', [0.05/0.85, 0.10/0.85]);
+
+% =========================================================================
+% Playback and Analysis Loop
+% =========================================================================
+speakerOut       = audioDeviceWriter('SampleRate', fsTarget);
+audioBuffer      = [];
+consecutiveCount = 0;
+timeHistory      = [];
+probHistory      = [];
+detHistory       = [];
+
+while ishandle(fig)
+    currSNR    = round(get(hSnrSlider, 'Value'));
+    currThresh = get(hThSlider, 'Value');
+    set(hSnrLabel, 'String', sprintf('SNR: %+d dB', currSNR));
+    set(hThLabel, 'String', sprintf('Decision Threshold: %.0f%%', currThresh * 100));
+    set(hThreshLine, 'Value', currThresh * 100, 'Label', sprintf('Threshold (%.0f%%)', currThresh * 100));
+    set(hTimelineThresh, 'Value', currThresh * 100);
+    
+    cmd = get(fig, 'UserData');
+    if ~isempty(cmd)
+        set(fig, 'UserData', '');
+        switch cmd
+            case 'load_main'
+                [fName, fPath] = uigetfile( ...
+                    {'*.wav;*.mp3;*.m4a;*.mp4;*.avi;*.mov;*.flac;*.ogg', 'Audio & Video Files'; '*.*', 'All Files'}, ...
+                    'Select Main Video or Audio File');
+                if ishandle(fig), figure(fig); end
+                if ~isequal(fName, 0)
+                    [x, fs] = audioread(fullfile(fPath, fName));
+                    x = mean(x, 2);
+                    if fs ~= fsTarget, x = resample(x, fsTarget, fs); end
+                    if length(x) < maxWinSamples
+                        x = [x; zeros(maxWinSamples - length(x), 1)];
+                    end
+                    if max(abs(x)) > 0, x = 0.85 * (x / max(abs(x))); end
+                    
+                    activeX = x(abs(x) > 0.05 * max(abs(x)));
+                    if isempty(activeX), activeX = x; end
+                    
+                    cleanAudio    = x;
+                    P_sig         = max(mean(activeX.^2), 1e-8);
+                    fileName      = fName;
+                    totalDuration = length(x) / fsTarget;
+                    numSteps      = floor(length(x) / stepSamples);
+                    stepIdx       = 1;
+                    resetBuffer   = true;
+                    isPlaying     = true;
+                    set(hBtnPlay, 'String', '⏸ Pause');
+                end
+                
+            case 'mode_change'
+                if get(hNoiseMode, 'Value') == 2 && isempty(noiseAudio)
+                    set(fig, 'UserData', 'load_noise');
+                end
+                
+            case 'load_noise'
+                [fName, fPath] = uigetfile( ...
+                    {'*.wav;*.mp3;*.m4a;*.mp4;*.flac;*.ogg', 'Noise Audio/Video Files'; '*.*', 'All Files'}, ...
+                    'Select Noise File (Horns / Street Noise)');
+                if ishandle(fig), figure(fig); end
+                if isequal(fName, 0)
+                    if isempty(noiseAudio), set(hNoiseMode, 'Value', 1); end
+                else
+                    [nz, fs] = audioread(fullfile(fPath, fName));
+                    nz = mean(nz, 2);
+                    if fs ~= fsTarget, nz = resample(nz, fsTarget, fs); end
+                    if max(abs(nz)) > 0, nz = 0.85 * (nz / max(abs(nz))); end
+                    
+                    activeNz = nz(abs(nz) > 0.05 * max(abs(nz)));
+                    if isempty(activeNz), activeNz = nz; end
+                    
+                    noiseAudio = nz;
+                    P_nz       = max(mean(activeNz.^2), 1e-8);
+                    set(hNoiseMode, 'Value', 2);
+                    set(hChkNoise, 'Value', 1);
+                end
+                
+            case 'toggle_play'
+                isPlaying = ~isPlaying;
+                if isPlaying
+                    set(hBtnPlay, 'String', '⏸ Pause');
+                else
+                    set(hBtnPlay, 'String', '▶ Play');
+                end
+                
+            case 'restart'
+                stepIdx     = 1;
+                resetBuffer = true;
+                isPlaying   = true;
+                set(hBtnPlay, 'String', '⏸ Pause');
+        end
+    end
+    
+    if ~ishandle(fig)
+        break;
+    end
+    
+    if ~isPlaying
+        pause(0.05);
+        drawnow;
+        continue;
+    end
+    
+    if resetBuffer
+        audioBuffer      = []; % يبدأ فارغاً لعدم تلويث التحليل بالأصفار
+        consecutiveCount = 0;
+        timeHistory      = nan(1, numSteps);
+        probHistory      = nan(1, numSteps);
+        detHistory       = nan(1, numSteps);
+        xlim(axTimeline, [0, max(totalDuration, 1)]);
+        resetBuffer      = false;
+    end
+    
+    if stepIdx > numSteps
+        if get(hChkLoop, 'Value') == 1
+            stepIdx = 1;
+            resetBuffer = true;
+            continue;
+        else
+            isPlaying = false;
+            set(hBtnPlay, 'String', '▶ Play');
+            continue;
+        end
+    end
+    
+    idxStart   = (stepIdx - 1) * stepSamples + 1;
+    idxEnd     = idxStart + stepSamples - 1;
+    cleanFrame = cleanAudio(idxStart:idxEnd);
+    
+    useNoise  = (get(hChkNoise, 'Value') == 1);
+    noiseMode = get(hNoiseMode, 'Value');
+    
+    if useNoise && noiseMode == 1
+        nzFrame   = randn(size(cleanFrame));
+        alpha     = sqrt(P_sig / (1.0 * 10^(currSNR / 10)));
+        rawMix    = cleanFrame + alpha * nzFrame;
+        playFrame = rawMix / max(1.0, 0.85 + 3 * alpha);
+        noiseTag  = sprintf('AWGN (%+d dB)', currSNR);
+        
+    elseif useNoise && noiseMode == 2 && ~isempty(noiseAudio)
+        nzLen   = length(noiseAudio);
+        nzStart = mod(idxStart - 1, nzLen) + 1;
+        nzIdx   = mod((nzStart : nzStart + stepSamples - 1) - 1, nzLen) + 1;
+        nzFrame = noiseAudio(nzIdx);
+        
+        alpha     = sqrt(P_sig / (P_nz * 10^(currSNR / 10)));
+        rawMix    = cleanFrame + alpha * nzFrame;
+        playFrame = rawMix / max(1.0, 0.85 * (1 + alpha));
+        noiseTag  = sprintf('Noise File (%+d dB)', currSNR);
+    else
+        playFrame = cleanFrame;
+        noiseTag  = 'Clean Audio (No Noise)';
+    end
+    
+    speakerOut(playFrame);
+    
+    tStart = tic;
+    
+    % تجميع الصوت ديناميكياً دون حشو بأصفار
+    audioBuffer = [audioBuffer; playFrame];
+    if length(audioBuffer) > maxWinSamples
+        audioBuffer = audioBuffer(end - maxWinSamples + 1 : end);
+    end
+    
+    newFrameRMS = rms(playFrame);
+    pkBuffer = max(abs(audioBuffer));
+    
+    if (newFrameRMS < silenceRMSThresh) || (pkBuffer < minPeakGate)
+        pSiren = 0;
+        consecutiveCount = max(0, consecutiveCount - 1);
+        set(hImg, 'CData', repmat(-7, nBands, tFrames));
+    else
+        % تجهيز الإشارة للتحليل: إذا كانت أقصر من 0.96 ثانية نكررها مؤقتاً بدل الأصفار
+        if length(audioBuffer) < minActiveSamples
+            repFactor = ceil(minActiveSamples / length(audioBuffer));
+            procAudio = repmat(audioBuffer, repFactor, 1);
+            procAudio = procAudio(1:minActiveSamples);
+        else
+            procAudio = audioBuffer;
+        end
+        
+        % تطبيق الفلتر الترددي لعزل ترددات السرينة وتقليل الضوضاء
+        procAudio = filtfilt(bFilt, aFilt, double(procAudio));
+        
+        pkProc = max(abs(procAudio));
+        if pkProc > 0
+            audioNorm = procAudio / pkProc;
+        else
+            audioNorm = procAudio;
+        end
+        
+        S = yamnetPreprocess(audioNorm, fsTarget);
+        if ndims(S) < 4
+            S = reshape(S, size(S, 1), size(S, 2), 1, []);
+        end
+        set(hImg, 'CData', double(S(:,:, 1, end))');
+        
+        emb = extractdata(predict(netYAM, dlarray(single(S), 'SSCB'), 'Outputs', featLayer));
+        emb = reshape(emb, 1024, []);
+        featVec = single([mean(emb, 2)', max(emb, [], 2)']);
+        
+        scores = predict(trainedNet, featVec);
+        pSiren = double(scores(sirenCol));
+        
+        if pSiren >= currThresh
+            consecutiveCount = min(consecutiveRequired + 1, consecutiveCount + 1);
+        else
+            consecutiveCount = max(0, consecutiveCount - 1);
+        end
+    end
+    
+    latencyMs   = toc(tStart) * 1000;
+    currentTime = idxEnd / fsTarget;
+    pct         = pSiren * 100;
+    isConfirmed = (consecutiveCount >= consecutiveRequired);
+    
+    timeHistory(stepIdx) = currentTime;
+    probHistory(stepIdx) = pct;
+    if isConfirmed
+        detHistory(stepIdx) = pct;
+    else
+        detHistory(stepIdx) = nan;
+    end
+    
+    set(hSpecTitle, 'String', sprintf('File: %s | %s | Time: %.1f / %.1f s | Inference: %.1f ms', ...
+        fileName, noiseTag, currentTime, totalDuration, latencyMs));
+    set(hBar, 'YData', pct);
+    set(hTimeline, 'XData', timeHistory, 'YData', probHistory);
+    set(hConfirmedPts, 'XData', timeHistory, 'YData', detHistory);
+    
+    if isConfirmed
+        set(hBar, 'FaceColor', [0.85 0.1 0.1]);
+        set(hStatus, 'String', sprintf('SIREN CONFIRMED! (%.1f%%)', pct), 'Color', [0.85 0.0 0.0]);
+    elseif consecutiveCount > 0
+        set(hBar, 'FaceColor', [0.95 0.6 0.1]);
+        set(hStatus, 'String', sprintf('Siren Suspected (%.1f%%) - Confirming %d/%d...', ...
+            pct, consecutiveCount, consecutiveRequired), 'Color', [0.8 0.4 0.0]);
+    else
+        set(hBar, 'FaceColor', [0.2 0.6 0.2]);
+        set(hStatus, 'String', 'Normal / No Siren Detected', 'Color', [0.1 0.5 0.1]);
+    end
+    
+    stepIdx = stepIdx + 1;
+    drawnow limitrate;
+end
+
+release(speakerOut);

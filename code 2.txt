@@ -1,0 +1,224 @@
+% =========================================================================
+% التقييم الرسمي 10-Fold CV بمعمارية YAMNet + NEWCNN (256 -> 64)
+% نظام حفظ وأرشفة تلقائي بدون حذف أي ملفات سابقة
+% المسار: D:\NEWCNN\Experiments\<التاريخ_والوقت_واسم_التجربة>
+% =========================================================================
+clear; clc; close all;
+rng(42);
+
+saveDir       = 'C:\Users\David Ehab\Downloads\New Model';
+featCachePath = fullfile(saveDir, 'YAMNet_Features.mat');
+metadataPath  = 'C:\Users\David Ehab\Downloads\Graduation_Project\UrbanSound8K\UrbanSound8K\metadata\UrbanSound8K.csv';
+assert(isfile(featCachePath), '❌ ملف YAMNet_Features.mat غير موجود.');
+
+% --- 1. إنشاء فولدر خاص بالتجربة الحالية بالتاريخ والوقت ---
+expName  = 'YAMNet_256_64_10FoldCV';
+timeTag  = datestr(now, 'yyyy-mm-dd_HH-MM-SS');
+expRoot  = fullfile(saveDir, 'Experiments');
+expDir   = fullfile(expRoot, sprintf('%s_%s', timeTag, expName));
+if ~exist(expDir, 'dir'), mkdir(expDir); end
+
+fprintf('📁 تم إنشاء فولدر خاص بهذه التجربة (لن يتم حذف أي ملفات قديمة):\n   %s\n\n', expDir);
+
+% --- 2. تحميل البيانات والـ Metadata ---
+load(featCachePath, 'XFeat', 'Y', 'folds');
+Y     = Y(:);
+folds = folds(:);
+N     = numel(Y);
+
+meta    = readtable(metadataPath, detectImportOptions(metadataPath));
+hasMeta = (height(meta) == N);
+if hasMeta
+    fsIDs = meta.fsID;
+end
+
+classes    = categories(Y);
+sirenCol   = find(strcmp(classes, 'Siren'));
+oofProb    = zeros(N, 1, 'single');
+foldAUC    = zeros(10, 1);
+netFold10  = [];
+
+fprintf('🚀 جاري تشغيل 10-Fold CV الرسمي بمعمارية YAMNet + NEWCNN (256 -> 64)...\n');
+tic;
+for f = 1:10
+    rng(42 + f);
+    testIdx = (folds == f);
+    valF    = mod(f, 10) + 1;
+    if f == 10, valF = 9; end
+    valIdx  = (folds == valF);
+    trIdx   = ~testIdx & ~valIdx;
+    
+    % منع أي تسرب على مستوى التسجيل الأصلي fsID
+    if hasMeta
+        fsTe   = unique(fsIDs(testIdx));
+        fsVa   = unique(fsIDs(valIdx));
+        trIdx  = trIdx  & ~ismember(fsIDs, [fsTe; fsVa]);
+        valIdx = valIdx & ~ismember(fsIDs, fsTe);
+        assert(isempty(intersect(unique(fsIDs(trIdx)),  fsTe)) && ...
+               isempty(intersect(unique(fsIDs(valIdx)), fsTe)));
+    end
+    
+    XTr = XFeat(trIdx, :);   YTr = Y(trIdx);
+    XVa = XFeat(valIdx, :);  YVa = Y(valIdx);
+    XTe = XFeat(testIdx, :);
+    
+    cnt = countcats(YTr);
+    w   = single(numel(YTr) ./ (2 * cnt(:)));
+    w(sirenCol) = w(sirenCol) * 1.25;
+    
+    layers = [
+        featureInputLayer(size(XTr, 2), 'Normalization', 'zscore', 'Name', 'in')
+        
+        dropoutLayer(0.35, 'Name', 'drop_in')
+        fullyConnectedLayer(256, 'Name', 'fc1')
+        batchNormalizationLayer('Name', 'bn1')
+        reluLayer('Name', 'relu1')
+        dropoutLayer(0.50, 'Name', 'drop1')
+        
+        fullyConnectedLayer(64, 'Name', 'fc2')
+        batchNormalizationLayer('Name', 'bn2')
+        reluLayer('Name', 'relu2')
+        dropoutLayer(0.30, 'Name', 'drop2')
+        
+        fullyConnectedLayer(2, 'Name', 'fc_out')
+        softmaxLayer('Name', 'softmax')
+    ];
+    
+    opts = trainingOptions('adam', ...
+        'InitialLearnRate', 1e-3, ...
+        'L2Regularization', 5e-3, ...
+        'LearnRateSchedule', 'piecewise', ...
+        'LearnRateDropFactor', 0.5, ...
+        'LearnRateDropPeriod', 10, ...
+        'MaxEpochs', 35, ...
+        'MiniBatchSize', 128, ...
+        'Shuffle', 'every-epoch', ...
+        'ValidationData', {XVa, YVa}, ...
+        'ValidationFrequency', 30, ...
+        'ValidationPatience', 8, ...
+        'OutputNetwork', 'best-validation-loss', ...
+        'Verbose', false, ...
+        'Plots', 'none');
+    
+    lossFcn = @(Yp, Tp) crossentropy(Yp, Tp, w, 'WeightsFormat', 'C');
+    netF    = trainnet(XTr, YTr, layers, lossFcn, opts);
+    scTe    = predict(netF, XTe);
+    pF      = scTe(:, sirenCol);
+    oofProb(testIdx) = pF;
+    
+    if f == 10
+        netFold10 = netF; % حفظ نسخة Fold 10 داخل فولدر التجربة
+    end
+    
+    yF = double(Y(testIdx) == 'Siren');
+    [~, ordF] = sort(pF, 'descend');
+    ySF = yF(ordF);
+    foldAUC(f) = trapz([0; cumsum(1-ySF)/max(1,sum(1-ySF)); 1], ...
+                       [0; cumsum(ySF)/max(1,sum(ySF)); 1]) * 100;
+    
+    fprintf('   ✅ Fold %2d / 10 | ROC-AUC = %5.2f%% | (Zero fsID Leakage)\n', f, foldAUC(f));
+end
+elapsedSec = toc;
+
+% --- 3. حساب التقييم الكلي وبناء جدول النتائج ---
+yAll = (Y == 'Siren');
+[~, sIdx] = sort(oofProb, 'descend');
+yS   = double(yAll(sIdx));
+fprC = [0; cumsum(1 - yS) / sum(~yS); 1];
+tprC = [0; cumsum(yS)     / sum(yS);  1];
+rocAll = trapz(fprC, tprC) * 100;
+
+thList = (0.20:0.05:0.90)';
+nTh    = numel(thList);
+RecCol = zeros(nTh, 1); PrecCol = zeros(nTh, 1); SpecCol = zeros(nTh, 1);
+F1Col  = zeros(nTh, 1); AccCol  = zeros(nTh, 1);
+FPCol  = zeros(nTh, 1); FNCol   = zeros(nTh, 1);
+
+fprintf('\n================ التقييم الرسمي 10-Fold CV (YAMNet + NEWCNN 256->64) ================\n');
+fprintf('📊 إجمالي العينات: %d ملف (Siren: %d | Other: %d)\n', N, sum(yAll), sum(~yAll));
+fprintf('📈 ROC-AUC الكلي: %.2f%% | متوسط الفولدات: %.2f%% (±%.2f%%)\n', rocAll, mean(foldAUC), std(foldAUC));
+fprintf('-------------------------------------------------------------------------------------\n');
+
+for k = 1:nTh
+    th = thList(k);
+    TP = sum(oofProb >= th &  yAll);
+    FN = sum(oofProb <  th &  yAll);
+    TN = sum(oofProb <  th & ~yAll);
+    FP = sum(oofProb >= th & ~yAll);
+    
+    RecCol(k)  = 100 * TP / max(1, TP + FN);
+    PrecCol(k) = 100 * TP / max(1, TP + FP);
+    SpecCol(k) = 100 * TN / max(1, TN + FP);
+    F1Col(k)   = 200 * TP / max(1, 2*TP + FP + FN);
+    AccCol(k)  = 100 * (TP + TN) / N;
+    FPCol(k)   = FP;
+    FNCol(k)   = FN;
+    
+    fprintf('Th=%.2f | Rec=%5.2f%% | Prec=%5.2f%% | Spec=%5.2f%% | F1=%5.2f%% | Acc=%5.2f%% | FP=%3d | FN=%3d\n', ...
+        th, RecCol(k), PrecCol(k), SpecCol(k), F1Col(k), AccCol(k), FP, FN);
+end
+fprintf('=====================================================================================\n');
+
+[bestF1, bestIdx] = max(F1Col);
+bestThCV = thList(bestIdx);
+fprintf('🏆 أفضل نقطة توازن رسمية (Max F1 = %.2f%%) عند العتبة Th = %.2f\n', bestF1, bestThCV);
+
+% --- 4. رسم وحفظ الرسومات داخل فولدر التجربة ---
+YPredAll = repmat(categorical({'Other'}, classes), size(Y));
+YPredAll(oofProb >= bestThCV) = 'Siren';
+
+fig = figure('Color', 'w', 'Position', [100, 100, 1100, 460], ...
+             'Name', 'Official 10-Fold CV Evaluation - YAMNet + NEWCNN');
+subplot(1, 2, 1);
+cm = confusionchart(Y, YPredAll);
+cm.Title         = sprintf('10-Fold CV Confusion Matrix (8,732 Clips | Th = %.2f)', bestThCV);
+cm.RowSummary    = 'row-normalized';
+cm.ColumnSummary = 'column-normalized';
+
+subplot(1, 2, 2);
+plot(fprC, tprC, 'b-', 'LineWidth', 2.2);
+hold on;
+plot([0 1], [0 1], '--k');
+grid on;
+xlabel('False Positive Rate (1 - Specificity)');
+ylabel('True Positive Rate (Recall)');
+title(sprintf('10-Fold CV ROC Curve (AUC = %.2f%%)', rocAll));
+
+exportgraphics(fig, fullfile(expDir, 'Evaluation_Plots.png'), 'Resolution', 200);
+
+% --- 5. حفظ كل الملفات في فولدر التجربة + تحديث السجل الرئيسي ---
+resultsTable = table(thList, RecCol, PrecCol, SpecCol, F1Col, AccCol, FPCol, FNCol, ...
+    'VariableNames', {'Threshold', 'Recall', 'Precision', 'Specificity', 'F1', 'Accuracy', 'FP', 'FN'});
+
+writetable(resultsTable, fullfile(expDir, 'Metrics_Table.csv'));
+
+save(fullfile(expDir, 'Experiment_Data_and_Model.mat'), ...
+    'oofProb', 'foldAUC', 'rocAll', 'bestThCV', 'bestF1', 'resultsTable', ...
+    'netFold10', 'classes', 'sirenCol', 'expName', 'timeTag');
+
+% كتابة ملخص نصي سريع تقرأه بأي محرر نصوص
+fid = fopen(fullfile(expDir, 'Summary_Report.txt'), 'w', 'n', 'UTF-8');
+fprintf(fid, 'Experiment: %s\nDate: %s\nDuration: %.1f sec\n', expName, timeTag, elapsedSec);
+fprintf(fid, 'ROC-AUC: %.2f%% (Mean Fold AUC: %.2f%% +- %.2f%%)\n', rocAll, mean(foldAUC), std(foldAUC));
+fprintf(fid, 'Best Threshold: %.2f | Recall: %.2f%% | Precision: %.2f%% | F1: %.2f%% | Acc: %.2f%%\n\n', ...
+    bestThCV, RecCol(bestIdx), PrecCol(bestIdx), bestF1, AccCol(bestIdx));
+for k = 1:nTh
+    fprintf(fid, 'Th=%.2f | Rec=%5.2f%% | Prec=%5.2f%% | Spec=%5.2f%% | F1=%5.2f%% | Acc=%5.2f%% | FP=%3d | FN=%3d\n', ...
+        thList(k), RecCol(k), PrecCol(k), SpecCol(k), F1Col(k), AccCol(k), FPCol(k), FNCol(k));
+end
+fclose(fid);
+
+% إضافة سطر في ملف المقارنة الرئيسي لكل التجارب
+historyPath = fullfile(expRoot, 'All_Experiments_History.csv');
+newRow = table(string(timeTag), string(expName), rocAll, bestThCV, ...
+    RecCol(bestIdx), PrecCol(bestIdx), bestF1, AccCol(bestIdx), string(expDir), ...
+    'VariableNames', {'Timestamp', 'Experiment', 'ROC_AUC', 'BestTh', 'Recall', 'Precision', 'F1', 'Accuracy', 'FolderPath'});
+
+if isfile(historyPath)
+    writetable(newRow, historyPath, 'WriteMode', 'append');
+else
+    writetable(newRow, historyPath);
+end
+
+fprintf('\n💾 تم حفظ كل مخرجات التجربة بأمان في:\n   %s\n', expDir);
+fprintf('📒 وتم تحديث جدول مقارنة التجارب في:\n   %s\n', historyPath);

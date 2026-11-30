@@ -1,0 +1,150 @@
+% =========================================================================
+% كود شامل للموديل الأول: YAMNet + NEWCNN (Th = 0.55)
+% 1) يحسب ويطبع Accuracy | Precision | Recall | F1 | Specificity | ROC-AUC | PR-AUC
+% 2) يرسم ويحفظ Full_Metrics_ROC_PR.png (CM + ROC + PR)
+% 3) يرسم ويحفظ Threshold_Curve_001.png (من 0.01 إلى 0.80 بخطوة 0.01)
+% المسار: D:\Model_YAMNet_NEWCNN
+% =========================================================================
+clear; clc; close all;
+
+modelFolder   = 'C:\Users\David Ehab\Downloads\New Model\Model_YAMNet_NEWCNN';
+cvPath        = fullfile(modelFolder, 'Experiment_Data_and_Model.mat');
+featCachePath = 'C:\Users\David Ehab\Downloads\New Model\YAMNet_Features.mat';
+
+assert(isfile(cvPath),        '❌ ملف النتائج غير موجود في: %s', cvPath);
+assert(isfile(featCachePath), '❌ ملف YAMNet_Features.mat غير موجود.');
+
+load(cvPath, 'oofProb', 'classes');
+load(featCachePath, 'Y');
+
+Y       = Y(:);
+oofProb = double(oofProb(:));
+yTrue   = (Y == 'Siren');
+N       = numel(yTrue);
+th      = 0.55;
+
+% --- 1. حساب المقاييس الأساسية عند العتبة 0.55 ---
+yPred = (oofProb >= th);
+TP = sum( yPred &  yTrue);
+FN = sum(~yPred &  yTrue);
+TN = sum(~yPred & ~yTrue);
+FP = sum( yPred & ~yTrue);
+
+Accuracy    = 100 * (TP + TN) / N;
+Recall      = 100 * TP / max(1, TP + FN);
+Precision   = 100 * TP / max(1, TP + FP);
+F1_Score    = 200 * TP / max(1, 2*TP + FP + FN);
+Specificity = 100 * TN / max(1, TN + FP);
+
+% --- 2. حساب ROC-AUC و PR-AUC ---
+[~, ord] = sort(oofProb, 'descend');
+ySorted  = double(yTrue(ord));
+nPos     = sum(yTrue);
+nNeg     = sum(~yTrue);
+
+TPR     = [0; cumsum(ySorted) / max(1, nPos); 1];
+FPR     = [0; cumsum(1 - ySorted) / max(1, nNeg); 1];
+ROC_AUC = trapz(FPR, TPR) * 100;
+
+cumTP   = cumsum(ySorted);
+PR_Rec  = [0; cumTP / max(1, nPos)];
+PR_Prec = [1; cumTP ./ (1:N)'];
+PR_AUC  = trapz(PR_Rec, PR_Prec) * 100;
+
+fprintf('================ YAMNet + NEWCNN (Th = %.2f) ================\n', th);
+fprintf('• Accuracy    : %6.2f%%\n', Accuracy);
+fprintf('• Precision   : %6.2f%%\n', Precision);
+fprintf('• Recall      : %6.2f%%\n', Recall);
+fprintf('• F1-Score    : %6.2f%%\n', F1_Score);
+fprintf('• Specificity : %6.2f%%\n', Specificity);
+fprintf('• ROC-AUC     : %6.2f%%\n', ROC_AUC);
+fprintf('• PR-AUC      : %6.2f%%\n', PR_AUC);
+fprintf('TP = %d | TN = %d | FP = %d | FN = %d | Total = %d\n', TP, TN, FP, FN, N);
+fprintf('=============================================================\n');
+
+% --- 3. رسم وحفظ (Confusion Matrix + ROC Curve + PR Curve) ---
+YPredCat = repmat(categorical({'Other'}, classes), size(Y));
+YPredCat(yPred) = 'Siren';
+
+fig1 = figure('Color', 'w', 'Position', [60, 120, 1380, 430], ...
+              'Name', 'YAMNet + NEWCNN - CM, ROC-AUC, PR-AUC');
+
+subplot(1, 3, 1);
+cm = confusionchart(Y, YPredCat);
+cm.Title         = sprintf('YAMNet + NEWCNN CM (Th = %.2f)', th);
+cm.RowSummary    = 'row-normalized';
+cm.ColumnSummary = 'column-normalized';
+
+subplot(1, 3, 2);
+plot(FPR, TPR, '-b', 'LineWidth', 2.2); hold on;
+plot([0 1], [0 1], '--k', 'LineWidth', 1.2);
+grid on;
+xlabel('False Positive Rate (1 - Specificity)');
+ylabel('True Positive Rate (Recall)');
+title(sprintf('ROC Curve (AUC = %.2f%%)', ROC_AUC));
+legend(sprintf('ROC-AUC = %.2f%%', ROC_AUC), 'Random', 'Location', 'southeast');
+
+subplot(1, 3, 3);
+plot(PR_Rec, PR_Prec, '-r', 'LineWidth', 2.2);
+grid on;
+xlabel('Recall');
+ylabel('Precision');
+title(sprintf('Precision-Recall Curve (PR-AUC = %.2f%%)', PR_AUC));
+legend(sprintf('PR-AUC = %.2f%%', PR_AUC), 'Location', 'southwest');
+
+outImg1 = fullfile(modelFolder, 'Full_Metrics_ROC_PR.png');
+exportgraphics(fig1, outImg1, 'Resolution', 250);
+fprintf('💾 تم حفظ صورة المقاييس والمنحنيات في:\n   %s\n', outImg1);
+
+% --- 4. حساب ورسم وحفظ كيرف الثريشولد (0.01 -> 0.80 بخطوة 0.01) ---
+thList = (0.01:0.01:0.80)';
+nTh    = numel(thList);
+Rec    = zeros(nTh, 1);
+Prec   = zeros(nTh, 1);
+F1     = zeros(nTh, 1);
+Acc    = zeros(nTh, 1);
+
+for k = 1:nTh
+    t = thList(k);
+    p = (oofProb >= t);
+    tp = sum( p &  yTrue);
+    fn = sum(~p &  yTrue);
+    tn = sum(~p & ~yTrue);
+    fp = sum( p & ~yTrue);
+    
+    Rec(k) = 100 * tp / max(1, tp + fn);
+    if (tp + fp) == 0
+        Prec(k) = 0;
+    else
+        Prec(k) = 100 * tp / (tp + fp);
+    end
+    F1(k)  = 200 * tp / max(1, 2*tp + fp + fn);
+    Acc(k) = 100 * (tp + tn) / N;
+end
+
+[maxF1, idxF1] = max(F1);
+bestTh = thList(idxF1);
+
+fig2 = figure('Color', 'w', 'Position', [100, 120, 980, 520], ...
+              'Name', 'Threshold Curve (Step 0.01) - YAMNet + NEWCNN');
+
+plot(thList, Rec,  '-b', 'LineWidth', 2.0, 'DisplayName', 'Recall (%)');   hold on;
+plot(thList, Prec, '-r', 'LineWidth', 2.0, 'DisplayName', 'Precision (%)');
+plot(thList, F1,   '-g', 'LineWidth', 2.2, 'DisplayName', 'F1-Score (%)');
+plot(thList, Acc,  '-k', 'LineWidth', 1.8, 'DisplayName', 'Accuracy (%)');
+
+xline(bestTh, '--m', sprintf('Best F1=%.2f%% @ Th=%.2f', maxF1, bestTh), ...
+      'LineWidth', 1.5, 'LabelVerticalAlignment', 'bottom', 'HandleVisibility', 'off');
+
+grid on;
+xlim([0.01 0.80]);
+ylim([40 100]);
+xlabel('Threshold (Step = 0.01)', 'FontSize', 11, 'FontWeight', 'bold');
+ylabel('Percentage (%)', 'FontSize', 11, 'FontWeight', 'bold');
+title('Threshold Curve (0.01 - 0.80, Step = 0.01) — YAMNet + NEWCNN', ...
+      'FontSize', 13, 'FontWeight', 'bold');
+legend('Location', 'southwest', 'FontSize', 10);
+
+outImg2 = fullfile(modelFolder, 'Threshold_Curve_001.png');
+exportgraphics(fig2, outImg2, 'Resolution', 250);
+fprintf('💾 تم حفظ كيرف الثريشولد في:\n   %s\n', outImg2);

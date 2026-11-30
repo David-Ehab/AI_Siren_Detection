@@ -1,0 +1,110 @@
+% =========================================================================
+% حساب ورسم كل مقاييس التقييم الرسمية:
+% Accuracy | Precision | Recall | F1-Score | Specificity | ROC-AUC | PR-AUC
+% =========================================================================
+clear; clc; close all;
+
+% لو عاوز الموديل الأول، شيل % من السطر اللي تحت وحطها فوق:
+% modelFolder = 'C:\Users\David Ehab\Downloads\New Model\Model_YAMNet_NEWCNN';
+
+cvPath        = fullfile(modelFolder, 'Experiment_Data_and_Model.mat');
+featCachePath = 'C:\Users\David Ehab\Downloads\New Model\YAMNet_Features.mat';
+
+assert(isfile(cvPath),        '❌ ملف النتائج غير موجود في: %s', cvPath);
+assert(isfile(featCachePath), '❌ ملف YAMNet_Features.mat غير موجود.');
+
+load(cvPath, 'oofProb', 'classes', 'bestThCV');
+load(featCachePath, 'Y');
+
+Y       = Y(:);
+oofProb = double(oofProb(:));
+yTrue   = (Y == 'Siren');
+N       = numel(yTrue);
+
+% العتبة المختارة (تلقائياً أفضل عتبة، وتقدر تعدلها يدوياً زي 0.55 أو 0.70 أو 0.80)
+th = bestThCV;
+
+% --- 1. حساب Confusion Matrix والمقاييس الأساسية ---
+yPred = (oofProb >= th);
+
+TP = sum( yPred &  yTrue);
+FN = sum(~yPred &  yTrue);
+TN = sum(~yPred & ~yTrue);
+FP = sum( yPred & ~yTrue);
+
+Accuracy    = 100 * (TP + TN) / N;
+Recall      = 100 * TP / max(1, TP + FN);
+Precision   = 100 * TP / max(1, TP + FP);
+F1_Score    = 200 * TP / max(1, 2*TP + FP + FN);
+Specificity = 100 * TN / max(1, TN + FP);
+
+% --- 2. حساب منحنى ROC و ROC-AUC ---
+[~, ord] = sort(oofProb, 'descend');
+ySorted  = double(yTrue(ord));
+
+nPos = sum(yTrue);
+nNeg = sum(~yTrue);
+
+TPR = [0; cumsum(ySorted) / max(1, nPos); 1];       % Recall
+FPR = [0; cumsum(1 - ySorted) / max(1, nNeg); 1];   % 1 - Specificity
+ROC_AUC = trapz(FPR, TPR) * 100;
+
+% --- 3. حساب منحنى Precision-Recall و PR-AUC ---
+cumTP     = cumsum(ySorted);
+cumAll    = (1:N)';
+PR_Rec    = [0; cumTP / max(1, nPos)];
+PR_Prec   = [1; cumTP ./ cumAll];
+PR_AUC    = trapz(PR_Rec, PR_Prec) * 100;
+
+% --- 4. طباعة التقرير الكامل ---
+fprintf('================ ملخص مقاييس التقييم (%s) ================\n', modelFolder);
+fprintf('📌 العتبة المستخدمة (Threshold) : %.2f\n', th);
+fprintf('-------------------------------------------------------------------\n');
+fprintf('• Accuracy    : %6.2f%%\n', Accuracy);
+fprintf('• Precision   : %6.2f%%\n', Precision);
+fprintf('• Recall      : %6.2f%%\n', Recall);
+fprintf('• F1-Score    : %6.2f%%\n', F1_Score);
+fprintf('• Specificity : %6.2f%%\n', Specificity);
+fprintf('• ROC-AUC     : %6.2f%%\n', ROC_AUC);
+fprintf('• PR-AUC      : %6.2f%%\n', PR_AUC);
+fprintf('-------------------------------------------------------------------\n');
+fprintf('TP = %d | TN = %d | FP = %d | FN = %d | Total = %d\n', TP, TN, FP, FN, N);
+fprintf('===================================================================\n');
+
+% --- 5. رسم Confusion Matrix + ROC Curve + PR Curve في شاشة واحدة ---
+YPredCat = repmat(categorical({'Other'}, classes), size(Y));
+YPredCat(yPred) = 'Siren';
+
+fig = figure('Color', 'w', 'Position', [60, 120, 1380, 430], ...
+             'Name', 'Full Evaluation Metrics (CM + ROC-AUC + PR-AUC)');
+
+% لوحة 1: Confusion Matrix
+subplot(1, 3, 1);
+cm = confusionchart(Y, YPredCat);
+cm.Title         = sprintf('Confusion Matrix (Th = %.2f)', th);
+cm.RowSummary    = 'row-normalized';
+cm.ColumnSummary = 'column-normalized';
+
+% لوحة 2: ROC Curve
+subplot(1, 3, 2);
+plot(FPR, TPR, '-b', 'LineWidth', 2.2); hold on;
+plot([0 1], [0 1], '--k', 'LineWidth', 1.2);
+grid on;
+xlabel('False Positive Rate (1 - Specificity)');
+ylabel('True Positive Rate (Recall)');
+title(sprintf('ROC Curve (AUC = %.2f%%)', ROC_AUC));
+legend(sprintf('ROC-AUC = %.2f%%', ROC_AUC), 'Random', 'Location', 'southeast');
+
+% لوحة 3: Precision-Recall Curve
+subplot(1, 3, 3);
+plot(PR_Rec, PR_Prec, '-r', 'LineWidth', 2.2);
+grid on;
+xlabel('Recall');
+ylabel('Precision');
+title(sprintf('Precision-Recall Curve (PR-AUC = %.2f%%)', PR_AUC));
+legend(sprintf('PR-AUC = %.2f%%', PR_AUC), 'Location', 'southwest');
+
+% حفظ الصورة بجودة عالية داخل فولدر الموديل
+outImg = fullfile(modelFolder, 'Full_Metrics_ROC_PR.png');
+exportgraphics(fig, outImg, 'Resolution', 250);
+fprintf('💾 تم حفظ صورة الرسومات الثلاثة بجودة عالية في:\n   %s\n', outImg);

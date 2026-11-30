@@ -1,0 +1,65 @@
+% =========================================================================
+% تنظيم وتصدير أفضل موديلين في فولدرين مستقلين مباشرة على D:\
+% 1) D:\Model_YAMNet_NEWCNN
+% 2) D:\Model_YAMNet_VGGish_Hybrid
+% (نسخ آمن فقط — لا يحذف ولا يعدّل أي ملفات في D:\NEWCNN)
+% =========================================================================
+clear; clc;
+
+srcRoot = 'C:\Users\David Ehab\Downloads\New Model';
+expRoot = fullfile(srcRoot, 'Experiments');
+
+dirYAM = 'C:\Users\David Ehab\Downloads\New Model\Model_YAMNet_NEWCNN';
+
+if ~exist(dirYAM, 'dir'), mkdir(dirYAM); end
+
+fprintf('📦 جاري تجهيز الفولدرين على D:\\ مباشرة...\n\n');
+
+% =========================================================================
+% أولاً: تجهيز فولدر D:\Model_YAMNet_NEWCNN
+% =========================================================================
+yamModelSrc = fullfile(srcRoot, 'trainedSirenModel_YAMNet.mat');
+assert(isfile(yamModelSrc), '❌ ملف trainedSirenModel_YAMNet.mat غير موجود في: %s', yamModelSrc);
+
+S1 = load(yamModelSrc);
+S1.modelType         = 'YAMNet + NEWCNN (256->64)';
+S1.officialThreshold = 0.55;
+S1.benchmarkSummary  = '10-Fold CV: ROC-AUC 98.38% | Th=0.55 -> Acc 97.71%, F1 89.15%, Rec 88.48%, Prec 89.84%';
+S1.exportDate        = datestr(now, 'yyyy-mm-dd HH:MM:SS');
+
+save(fullfile(dirYAM, 'Model_YAMNet_NEWCNN.mat'), '-struct', 'S1');
+
+% نسخ أحدث تقارير ورسومات YAMNet_256_64_10FoldCV إن وُجدت
+mYAM = dir(fullfile(expRoot, '*YAMNet_256_64_10FoldCV*', 'Summary_Report.txt'));
+if ~isempty(mYAM)
+    [~, idx] = max([mYAM.datenum]);
+    expFolderY = mYAM(idx).folder;
+    for fn = {'Summary_Report.txt', 'Metrics_Table.csv', 'Evaluation_Plots.png', 'Experiment_Data_and_Model.mat'}
+        fSrc = fullfile(expFolderY, fn{1});
+        if isfile(fSrc), copyfile(fSrc, fullfile(dirYAM, fn{1})); end
+    end
+end
+
+% نسخ سكربتات التشغيل والتقييم الخاصة بهذا الموديل إن وُجدت
+for fn = {'testLive_YAMNet_SingleTh.m', 'testLive_YAMNet_DualTh.m', 'run_10Fold_CV_Saved.m', 'sweep_Thresholds_001.m'}
+    fSrc = fullfile(srcRoot, fn{1});
+    if isfile(fSrc), copyfile(fSrc, fullfile(dirYAM, fn{1})); end
+end
+
+% كتابة بطاقة تعريف للموديل الأول
+fid1 = fopen(fullfile(dirYAM, 'README.txt'), 'w', 'n', 'UTF-8');
+fprintf(fid1, 'Model Name      : YAMNet + NEWCNN (256 -> 64)\n');
+fprintf(fid1, 'Model File      : Model_YAMNet_NEWCNN.mat\n');
+fprintf(fid1, 'Validation      : 10-Fold CV (8,732 clips, Zero fsID Leakage)\n');
+fprintf(fid1, 'ROC-AUC         : 98.38%% (Mean Fold: 99.08%% +- 1.04%%)\n');
+fprintf(fid1, 'Best Threshold  : 0.55\n');
+fprintf(fid1, 'Metrics @ 0.55  : Acc=97.71%% | F1=89.15%% | Recall=88.48%% | Precision=89.84%% | Spec=98.81%%\n');
+fclose(fid1);
+
+fprintf('✅ تم تجهيز الموديل الأول بنجاح في:\n   %s\n\n', dirYAM);
+
+
+
+% عرض محتويات الفولدرين للتأكيد
+fprintf('================ محتويات D:\\Model_YAMNet_NEWCNN ================\n');
+disp({dir(dirYAM).name}');

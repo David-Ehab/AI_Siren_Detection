@@ -1,0 +1,202 @@
+% =========================================================================
+% NEWCNN Ultimate: YAMNet Embeddings + Deep Learning Toolbox (trainnet)
+% المسار: D:\NEWCNN | الداتاسيت: D:\project3\UrbanSound8K
+% =========================================================================
+clear; clc; close all;
+rng(42);
+
+audioFolder  = 'C:\Users\David Ehab\Downloads\Graduation_Project\UrbanSound8K\UrbanSound8K\audio';
+metadataPath = 'C:\Users\David Ehab\Downloads\Graduation_Project\UrbanSound8K\UrbanSound8K\metadata\UrbanSound8K.csv';
+saveDir      = 'C:\Users\David Ehab\Downloads\New Model';
+if ~exist(saveDir, 'dir'), mkdir(saveDir); end
+
+featCachePath = fullfile(saveDir, 'YAMNet_Features.mat');
+modelSavePath = fullfile(saveDir, 'trainedSirenModel_YAMNet.mat');
+
+% 1. استخراج خصائص YAMNet (أو تحميلها فوراً لو محفوظة)
+if isfile(featCachePath)
+    fprintf('📂 تم العثور على خصائص YAMNet المحفوظة، جاري التحميل...\n');
+    load(featCachePath, 'XFeat', 'Y', 'folds');
+else
+    try
+        netYAM = audioPretrainedNetwork("yamnet");
+    catch
+        error(['❌ حزمة YAMNet غير مثبتة! افتح MATLAB -> Add-Ons -> Get Add-Ons ' ...
+               'وابحث عن "Audio Toolbox Model for YAMNet Network" وثبّتها ثم أعد التشغيل.']);
+    end
+    
+    % تحديد طبقة الـ Embeddings (1024 ميزة) تلقائياً
+    gapIdx    = find(arrayfun(@(l) isa(l, 'nnet.cnn.layer.GlobalAveragePooling2DLayer'), netYAM.Layers), 1, 'last');
+    featLayer = netYAM.Layers(gapIdx).Name;
+    
+    opts     = detectImportOptions(metadataPath);
+    meta     = readtable(metadataPath, opts);
+    numFiles = height(meta);
+    
+    XFeat     = zeros(numFiles, 2048, 'single'); % [Mean(1024), Max(1024)]
+    Y         = categorical(meta.classID == 8, [true, false], {'Siren', 'Other'});
+    folds     = meta.fold;
+    validMask = false(numFiles, 1);
+    
+    fprintf('🚀 جاري استخراج بصمة YAMNet لعدد %d ملف (بدون قص أو تشويه)...\n', numFiles);
+    tic;
+    for i = 1:numFiles
+        filePath = fullfile(audioFolder, sprintf('fold%d', meta.fold(i)), meta.slice_file_name{i});
+        if ~isfile(filePath), continue; end
+        
+        [audioIn, fs] = audioread(filePath);
+        if size(audioIn, 2) > 1, audioIn = mean(audioIn, 2); end
+        
+        % تطبيع الشدة عشان السراين البعيدة تبقى واضحة زي القريبة
+        pk = max(abs(audioIn));
+        if pk < 1e-6, continue; end
+        audioIn = audioIn / pk;
+        
+        % لو الملف أقل من ثانية نكمّله لثانية فقط (عشان YAMNet مياخدش صمت زيادة)
+        minSamples = ceil(1.0 * fs);
+        if length(audioIn) < minSamples
+            audioIn = [audioIn; zeros(minSamples - length(audioIn), 1)];
+        end
+        
+        % تجهيز إطارات YAMNet واستخراج الـ Embeddings
+        S = yamnetPreprocess(audioIn, fs);
+        if ndims(S) < 4
+            S = reshape(S, size(S, 1), size(S, 2), 1, []);
+        end
+        
+        emb = extractdata(predict(netYAM, dlarray(single(S), 'SSCB'), 'Outputs', featLayer));
+        emb = reshape(emb, 1024, []); % [1024 x numPatches]
+        
+        % دمج المتوسط (السياق العام) + الأقصى (يلقط السرينة حتى لو ظهرت لثانية واحدة)
+        XFeat(i, :) = [mean(emb, 2)', max(emb, [], 2)'];
+        validMask(i) = true;
+        
+        if mod(i, 500) == 0
+            fprintf('⏳ تم استخراج %d من %d ملف...\n', i, numFiles);
+        end
+    end
+    toc;
+    
+    XFeat = XFeat(validMask, :);
+    Y     = Y(validMask);
+    folds = folds(validMask);
+    
+    save(featCachePath, 'XFeat', 'Y', 'folds', '-v7.3');
+    fprintf('💾 تم حفظ خصائص YAMNet في: %s\n', featCachePath);
+end
+
+% 2. التقسيم الصارم حسب الـ Folds (بدون أي تسريب بيانات)
+Y     = Y(:);
+folds = folds(:);
+
+trainIdx = ismember(folds, 1:8);
+valIdx   = (folds == 9);
+testIdx  = (folds == 10);
+
+XTrain = XFeat(trainIdx, :);   YTrain = Y(trainIdx);
+XVal   = XFeat(valIdx, :);     YVal   = Y(valIdx);
+XTest  = XFeat(testIdx, :);    YTest  = Y(testIdx);
+
+% 3. حساب أوزان الفئات (مع تعزيز خفيف للـ Recall)
+classes     = categories(YTrain);
+sirenCol    = find(strcmp(classes, 'Siren'));
+counts      = countcats(YTrain);
+total       = numel(YTrain);
+costWeights = single(total ./ (2 * counts));
+costWeights(sirenCol) = costWeights(sirenCol) * 1.25;
+
+% 4. مصنف عصبي خفيف وسريع فوق بصمة YAMNet (Deep Learning Toolbox)
+layers = [
+    featureInputLayer(size(XTrain, 2), 'Normalization', 'zscore', 'Name', 'in')
+    
+    dropoutLayer(0.35, 'Name', 'drop_in')
+    fullyConnectedLayer(256, 'Name', 'fc1')
+    batchNormalizationLayer('Name', 'bn1')
+    reluLayer('Name', 'relu1')
+    dropoutLayer(0.50, 'Name', 'drop1')
+    
+    fullyConnectedLayer(64, 'Name', 'fc2')
+    batchNormalizationLayer('Name', 'bn2')
+    reluLayer('Name', 'relu2')
+    dropoutLayer(0.30, 'Name', 'drop2')
+    
+    fullyConnectedLayer(2, 'Name', 'fc_out')
+    softmaxLayer('Name', 'softmax')
+];
+
+options = trainingOptions('adam', ...
+    'InitialLearnRate', 1e-3, ...
+    'L2Regularization', 5e-3, ...
+    'LearnRateSchedule', 'piecewise', ...
+    'LearnRateDropFactor', 0.5, ...
+    'LearnRateDropPeriod', 10, ...
+    'MaxEpochs', 35, ...
+    'MiniBatchSize', 128, ...
+    'Shuffle', 'every-epoch', ...
+    'ValidationData', {XVal, YVal}, ...
+    'ValidationFrequency', 30, ...
+    'ValidationPatience', 8, ...
+    'OutputNetwork', 'best-validation-loss', ...
+    'Verbose', false, ...
+    'Plots', 'training-progress');
+
+lossFcn = @(Y, T) crossentropy(Y, T, costWeights, 'WeightsFormat', 'C');
+
+fprintf('🚀 جاري تدريب المصنف فوق YAMNet...\n');
+trainedNet = trainnet(XTrain, YTrain, layers, lossFcn, options);
+
+% 5. اختيار أفضل عتبة على Fold 9
+scoresVal = predict(trainedNet, XVal);
+pVal      = scoresVal(:, sirenCol);
+
+bestTh = 0.50;
+bestF1 = 0;
+for th = 0.10:0.05:0.85
+    predV = pVal >= th;
+    trueV = (YVal == 'Siren');
+    TP = sum(predV & trueV);
+    FP = sum(predV & ~trueV);
+    FN = sum(~predV & trueV);
+    f1V = (2 * TP) / (2 * TP + FP + FN + eps) * 100;
+    if f1V > bestF1
+        bestF1 = f1V;
+        bestTh = th;
+    end
+end
+
+% 6. التقييم النهائي العادل على Fold 10 المستقل
+scoresTest = predict(trainedNet, XTest);
+probSiren  = scoresTest(:, sirenCol);
+
+fprintf('\n================ جدول تقييم YAMNet + NEWCNN على Fold 10 المستقل ================\n');
+for th = 0.10:0.05:0.85
+    YPred = repmat(categorical({'Other'}, classes), size(YTest));
+    YPred(probSiren >= th) = 'Siren';
+    
+    TP = sum(YTest == 'Siren' & YPred == 'Siren');
+    FN = sum(YTest == 'Siren' & YPred == 'Other');
+    TN = sum(YTest == 'Other' & YPred == 'Other');
+    FP = sum(YTest == 'Other' & YPred == 'Siren');
+    
+    rec  = (TP / max(1, TP + FN)) * 100;
+    prec = (TP / max(1, TP + FP)) * 100;
+    f1   = (2 * TP) / (2 * TP + FP + FN + eps) * 100;
+    acc  = ((TP + TN) / length(YTest)) * 100;
+    
+    fprintf('Th = %.2f | Recall = %5.2f%% | Precision = %5.2f%% | F1 = %5.2f%% | Acc = %5.2f%%\n', ...
+        th, rec, prec, f1, acc);
+end
+fprintf('================================================================================\n');
+fprintf('🎯 العتبة المختارة من Fold 9: %.2f\n', bestTh);
+
+YPredFinal = repmat(categorical({'Other'}, classes), size(YTest));
+YPredFinal(probSiren >= bestTh) = 'Siren';
+
+figure('Name', 'YAMNet + NEWCNN Evaluation (Fold 10)');
+cm = confusionchart(YTest, YPredFinal);
+cm.Title = sprintf('Fold 10 Confusion Matrix - YAMNet (Th = %.2f)', bestTh);
+cm.RowSummary = 'row-normalized';
+cm.ColumnSummary = 'column-normalized';
+
+save(modelSavePath, 'trainedNet', 'bestTh', 'classes', 'sirenCol');
+fprintf('✅ تم حفظ الموديل في: %s\n', modelSavePath);
